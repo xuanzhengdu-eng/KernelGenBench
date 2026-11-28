@@ -535,6 +535,9 @@ def is_pytorch_op(api: str, namespace: str = "") -> bool:
     """Return True if api is a registered PyTorch operator in IMPL_INFO."""
     if namespace:
         return False
+    # Keep non-ATen qualified names intact for baseline lookup and selection.
+    if "::" in api and api.split("::", 1)[0] != "aten":
+        return False
     return api in IMPL_INFO
 
 # ============ MM Shape-Specific Benchmark ============
