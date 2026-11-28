@@ -9560,27 +9560,6 @@ def test_index_1d_special_case(dtype):
 # ========== index ==========
 @label("index")
 @parametrize("dtype", [torch.float32])
-def test_index_error_empty_indices(dtype):
-    """Test error handling: empty indices"""
-    inp = torch.randn((32, 64), dtype=dtype, device=device)
-    indices = []
-
-    # Newer PyTorch raises IndexError for this invalid index list. Verify the
-    # reference first so an upstream INTERNAL ASSERT is not counted as a pass,
-    # then independently verify the candidate under dispatch.
-    with pytest.raises(IndexError, match="at least one index must be provided"):
-        torch.ops.aten.index(inp, indices)
-    with pytest.raises(IndexError, match="at least one index must be provided"):
-        with kernelgenbench.use_ops(REGISTERED_OPS):
-            torch.ops.aten.index(inp, indices)
-
-
-
-
-
-# ========== index ==========
-@label("index")
-@parametrize("dtype", [torch.float32])
 def test_index_error_too_many_indices(dtype):
     """Test error handling: too many indices"""
     inp = torch.randn((32, 64), dtype=dtype, device=device)
@@ -9723,24 +9702,6 @@ def test_index_put__accumulate_repeated_indices(dtype):
 
 
 # Additional test cases for index_put to improve coverage
-
-
-
-# ========== index_put_ ==========
-@label("index_put_")
-@parametrize("dtype", [torch.float32])
-def test_index_put__error_all_none(dtype):
-    """Test error handling: all None indices for in-place"""
-    inp = torch.randn((32, 64), dtype=dtype, device=device)
-    indices = [None, None]
-    values = torch.randn((32, 64), dtype=dtype, device=device)
-
-    with pytest.raises(
-        ValueError, match="At least one non-None index tensor is required"
-    ):
-        torch.ops.aten.index_put_(inp, indices, values, accumulate=False)
-
-
 
 
 

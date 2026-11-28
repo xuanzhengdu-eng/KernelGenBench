@@ -45,6 +45,15 @@ storage falls below 5 GiB. The upstream tests also contain performance loops;
 those loops still execute and the full run may take a long time. Ref-versus-ref
 performance numbers are diagnostic noise and must not be presented as speedups.
 
+## Explicit index-case exclusions
+
+The H20 test set excludes two invalid-input cases at the user's request:
+`aten::index` with an empty index list, and `aten::index_put_` with all indices
+`None`. PyTorch 2.9 raised an internal assertion for these inputs on the tested
+host. Removing the cases narrows error-handling coverage; it does not fix the
+underlying PyTorch behavior. The remaining sets contain 29 `index` cases and
+44 `index_put_` cases, including the too-many-indices and repeated-index tests.
+
 ## Optional SM90 AllSpark reference adapter
 
 The stock vLLM 0.13 wheel does not contain the required SM90 AllSpark GEMM and
