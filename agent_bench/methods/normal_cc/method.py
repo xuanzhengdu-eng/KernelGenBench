@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,8 @@ INSTRUCTIONS_TEMPLATE = TEMPLATES_DIR / "instructions.md"
 # Verification tool path (shared tools directory)
 AGENT_BENCH_DIR = METHOD_DIR.parent.parent
 VERIFY_SCRIPT = AGENT_BENCH_DIR / "tools" / "verify_single.py"
+FIXED_PROMPTS_DIR = AGENT_BENCH_DIR / "fixed_prompts" / "KernelGenBench"
+_FIXED_VERIFY_SCRIPT = "/data/KernelGenBench/agent_bench/tools/verify_single.py"
 
 
 class NormalCCMethod(BaseMethod):
@@ -123,6 +126,29 @@ class NormalCCMethod(BaseMethod):
 
         return enhanced_prompt
 
+    def _read_fixed_prompt(self, prompt_path: Path, operator: str, gpu_id: int) -> str:
+        """Load the frozen Claude Code prompt and bind device and tool path."""
+        if not isinstance(gpu_id, int) or gpu_id < 0:
+            raise ValueError(f"Invalid assigned GPU ID: {gpu_id!r}")
+        stem = Path(prompt_path).stem
+        if "__" not in stem:
+            raise ValueError(f"Invalid fixed prompt name: {stem}")
+        namespace, name = stem.split("__", 1)
+        full_name = f"{namespace}::{name}"
+        if namespace not in ("aten", "vllm13", "cublas") or operator not in (name, full_name):
+            raise ValueError(f"Operator does not match fixed prompt: {operator} / {stem}")
+        fixed_path = FIXED_PROMPTS_DIR / (stem + ".md")
+        prompt = fixed_path.read_text(encoding="utf-8")
+        label = "- **GPU ID**: 2"
+        device = "CUDA_VISIBLE_DEVICES=2"
+        verify_cmd = f"--op {full_name} --dataset KernelGenBench"
+        if (prompt.count(label) != 1 or prompt.count(device) != 2 or
+                prompt.count(_FIXED_VERIFY_SCRIPT) != 1 or prompt.count(verify_cmd) != 1):
+            raise ValueError(f"Unexpected fixed prompt format: {full_name}")
+        return (prompt.replace(label, f"- **GPU ID**: {gpu_id}", 1)
+                .replace(device, f"CUDA_VISIBLE_DEVICES={gpu_id}")
+                .replace(_FIXED_VERIFY_SCRIPT, shlex.quote(str(VERIFY_SCRIPT.resolve())), 1))
+
     def launch(
         self,
         operator: str,
@@ -134,21 +160,17 @@ class NormalCCMethod(BaseMethod):
         """Launch CC process with enhanced prompt."""
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
-        # Read base prompt
-        with open(prompt_path) as f:
-            base_prompt = f.read()
-
-        # Get dataset from config
         dataset = config.get("dataset", "KernelGenBench")
-
-        # Build enhanced prompt with verification instructions
-        prompt = self._build_enhanced_prompt(
-            base_prompt=base_prompt,
-            operator=operator,
-            gpu_id=gpu_id,
-            workspace_dir=workspace_dir,
-            dataset=dataset,
-        )
+        if dataset.startswith("KernelGenBench"):
+            # The file already contains the complete Claude Code instructions.
+            prompt = self._read_fixed_prompt(prompt_path, operator, gpu_id)
+        else:
+            with open(prompt_path, encoding="utf-8") as f:
+                base_prompt = f.read()
+            prompt = self._build_enhanced_prompt(
+                base_prompt=base_prompt, operator=operator, gpu_id=gpu_id,
+                workspace_dir=workspace_dir, dataset=dataset,
+            )
 
         # Save prompt for debugging
         prompt_save_path = workspace_dir / "prompt.md"
