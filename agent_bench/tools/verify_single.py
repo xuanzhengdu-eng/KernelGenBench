@@ -46,6 +46,8 @@ PROJECT_ROOT = AGENT_BENCH_DIR.parent
 # Add project paths
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(AGENT_BENCH_DIR))
+from test_modules import get_test_modules
 
 logger = logging.getLogger(__name__)
 
@@ -200,7 +202,7 @@ def verify_single_kernel(
 
     # Get test module
     try:
-        test_module = get_test_module(dataset, config)
+        test_modules = get_test_modules(dataset, config)
     except ValueError as e:
         return {
             "passed": False,
@@ -210,10 +212,11 @@ def verify_single_kernel(
             "failed_tests": 0,
         }
 
-    if not Path(test_module).exists():
+    missing_modules = [module for module in test_modules if not Path(module).exists()]
+    if missing_modules:
         return {
             "passed": False,
-            "error": f"Test module not found: {test_module}",
+            "error": f"Test module not found: {missing_modules[0]}",
             "total_tests": 0,
             "passed_tests": 0,
             "failed_tests": 0,
@@ -254,13 +257,13 @@ def verify_single_kernel(
         )
 
         verifier = Verifier(verify_config)
-        verifier.set_modules(modules=[test_module], mode="accuracy")
+        verifier.set_modules(modules=test_modules, mode="accuracy")
 
         # Determine namespace: extract from operator name if it has ::, otherwise infer from dataset
         if "::" in operator:
             full_name = operator
         else:
-            namespace = "aten"
+            namespace = {"KernelGenBench-vllm": "vllm13", "KernelGenBench-cublas": "cublas"}.get(dataset, "aten")
             full_name = f"{namespace}::{operator}"
 
         # Prepare verification request
@@ -439,15 +442,26 @@ Examples:
         import io
         import contextlib
         captured_stdout = io.StringIO()
-        with contextlib.redirect_stdout(captured_stdout):
-            result = verify_single_kernel(
-                code_path=args.code,
-                operator=args.op,
-                dataset=args.dataset,
-                timeout=args.timeout,
-                config=config,
-                output_dir=args.output_dir,
-            )
+        # Spawned verification workers inherit file descriptors, not Python's
+        # redirect_stdout object. Redirect fd 1 as well so their output cannot
+        # corrupt the JSON document returned to the agent.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved_stdout_fd = os.dup(1)
+        try:
+            os.dup2(2, 1)
+            with contextlib.redirect_stdout(captured_stdout):
+                result = verify_single_kernel(
+                    code_path=args.code,
+                    operator=args.op,
+                    dataset=args.dataset,
+                    timeout=args.timeout,
+                    config=config,
+                    output_dir=args.output_dir,
+                )
+        finally:
+            os.dup2(saved_stdout_fd, 1)
+            os.close(saved_stdout_fd)
         # Log captured output to stderr if any
         captured = captured_stdout.getvalue()
         if captured:

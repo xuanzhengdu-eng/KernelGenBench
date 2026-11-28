@@ -213,8 +213,8 @@ def run(args):
         config.setdefault("agent", {})["target_speedup"] = args.target_speedup
 
     # Get method (auto-detect from run config when resuming)
-    method_name = args.method
-    if args.resume and method_name == "naive_cc":
+    method_name = args.method or ("normal_cc" if args.dataset.startswith("KernelGenBench") else "naive_cc")
+    if args.resume and args.method is None:
         # User didn't explicitly specify method, try to detect from run config
         run_config_path = (SCRIPT_DIR / config.get("paths", {}).get("runs", "runs")
                           / args.resume / "config.yaml")
@@ -236,6 +236,9 @@ def run(args):
     is_kgb = dataset.startswith("KernelGenBench")
     prompts_dataset = "KernelGenBench" if is_kgb else dataset
     dataset_prompts_dir = prompts_dir / prompts_dataset
+    if is_kgb and method.name == "normal_cc":
+        # Frozen Claude Code prompts are complete; do not regenerate them.
+        dataset_prompts_dir = SCRIPT_DIR / "fixed_prompts" / "KernelGenBench"
 
     # Load operators from prompt files
     namespace = "aten"
@@ -257,7 +260,7 @@ def run(args):
     # Filter operators if specified (exact match on operator name)
     if args.op:
         filter_ops = set(args.op.split(","))
-        ops = [op for op in ops if op.split("::")[-1] in filter_ops]
+        ops = [op for op in ops if op in filter_ops or op.split("::")[-1] in filter_ops]
 
     logger.info(f"Loaded {len(ops)} operators for dataset {dataset}")
 
@@ -436,7 +439,8 @@ def run(args):
 
                 if result.code:
                     # Save kernel to unified directory
-                    kernel_path = kernels_dir / f"{op_name}.py"
+                    saved_name = full_name.replace("::", "__") if is_kgb else op_name
+                    kernel_path = kernels_dir / f"{saved_name}.py"
                     kernel_path.write_text(result.code)
 
                     logger.info(f"[SUCCESS] {op_name} ({elapsed:.0f}s)")
@@ -511,9 +515,9 @@ def main():
     parser.add_argument(
         "--method", "-m",
         type=str,
-        default="naive_cc",
+        default=None,
         choices=list_methods(),
-        help=f"Agent method to use (default: naive_cc, available: {', '.join(list_methods())})"
+        help=f"Agent method (default: normal_cc for KernelGenBench, otherwise naive_cc; available: {', '.join(list_methods())})"
     )
     parser.add_argument(
         "--resume", "-r",

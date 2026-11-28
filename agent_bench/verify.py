@@ -110,7 +110,8 @@ def verify_kernels(
         kernel_files = [f for f in kernel_files
                         if f.stem in filter_ops
                         or (dataset.startswith("KernelGenBench") and "__" in f.stem
-                            and f.stem.split("__", 1)[1] in filter_ops)]
+                            and (f.stem.replace("__", "::", 1) in filter_ops
+                                 or f.stem.split("__", 1)[1] in filter_ops))]
 
     logger.info(f"Found {len(kernel_files)} kernels to verify")
 
