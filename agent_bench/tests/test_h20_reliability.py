@@ -86,11 +86,12 @@ def test_batch_reports_full_denominator_and_withholds_unreliable_score(tmp_path)
         summary = verify.verify_kernels(tmp_path, "KernelGenBench", {}, device_count=1)["summary"]
     assert summary["pass_rate_verified"] == "100.0%"
     assert summary["overall_pass_rate"] == "33.3%" and summary["expected_tasks"] == 3
+    assert summary["pass_rate"] == "33.3%"
     progress["operators"]["aten::add"]["failure_kind"] = "launch_error"
     (tmp_path / "progress.json").write_text(json.dumps(progress))
     with patch.object(verifier_module, "Verifier", FakeVerifier):
         summary = verify.verify_kernels(tmp_path, "KernelGenBench", {}, device_count=1)["summary"]
-    assert summary["overall_pass_rate"] is None and summary["generation_errors"]
+    assert summary["overall_pass_rate"] is None and summary["pass_rate"] is None and summary["generation_errors"]
 
 
 def test_claude_api_error_is_not_a_model_submission(tmp_path):

@@ -187,7 +187,9 @@ def verify_kernels(
             "run_name": run_dir.name,
             "dataset": dataset,
             "summary": {"total": 0, "passed": 0, "failed": 0, "errors": 0,
-                        "not_verified": 0, "pass_rate": "0%", "pass_rate_verified": "0%",
+                        "not_verified": 0,
+                        "pass_rate": "0.0%" if scope and run_complete and not generation_errors else None,
+                        "pass_rate_verified": None,
                         "expected_tasks": len(scope) if scope is not None else None,
                         "missing_submissions": sorted(scope) if scope is not None else None,
                         "generation_errors": generation_errors,
@@ -254,7 +256,8 @@ def verify_kernels(
             failed += 1
 
     total = len(operators_results)
-    pass_rate = f"{passed / total * 100:.1f}%" if total > 0 else "0%"
+    tested = passed + failed
+    pass_rate_verified = f"{passed / tested * 100:.1f}%" if tested else None
     unreported = sorted(requested_names - set(operators_results))
     scope, run_complete, generation_errors = get_run_scope(run_dir, operators)
     missing_submissions = sorted(scope - requested_names) if scope is not None else None
@@ -273,8 +276,8 @@ def verify_kernels(
             "failed": failed,
             "errors": errors,
             "not_verified": not_verified,
-            "pass_rate": pass_rate,
-            "pass_rate_verified": pass_rate,
+            "pass_rate": overall,
+            "pass_rate_verified": pass_rate_verified,
             "expected_tasks": len(scope) if scope is not None else None,
             "missing_submissions": missing_submissions,
             "unexpected_submissions": unexpected_submissions,
