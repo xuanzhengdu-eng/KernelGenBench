@@ -57,6 +57,8 @@ class KernelGenBenchAdapter(FrameworkAdapter):
         return self._get_adapter(op_name).get_reference_code(func, op_name)
 
     def get_impl_info(self, kernel_name: str) -> Any:
+        if "::" in kernel_name:
+            return self._get_adapter(kernel_name).get_impl_info(kernel_name.split("::", 1)[1])
         result = self.vllm_adapter.get_impl_info(kernel_name)
         if result is not None:
             return result

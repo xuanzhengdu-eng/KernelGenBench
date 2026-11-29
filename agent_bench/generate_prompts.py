@@ -18,6 +18,7 @@
 
 import argparse
 import inspect
+import re
 import sys
 from pathlib import Path
 
@@ -131,6 +132,9 @@ def get_baseline_operator_info(op_name: str, namespace: str, baseline_func=None)
     if baseline_func is not None:
         try:
             sig = inspect.signature(baseline_func)
+            if not sig.parameters or any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                                         for p in sig.parameters.values()):
+                raise ValueError(f"Non-specific baseline signature: {sig}")
             info["signatures"] = f"- `{op_name}`: `{op_name}{sig}`"
             params = []
             for pname, param in sig.parameters.items():
@@ -138,7 +142,7 @@ def get_baseline_operator_info(op_name: str, namespace: str, baseline_func=None)
                     params.append(f"  - `{pname}`: {param.annotation}")
                 else:
                     params.append(f"  - `{pname}`")
-            info["input_args"] = "\n".join(params) if params else f"(See {namespace} documentation)"
+            info["input_args"] = "\n".join(params)
 
             doc = inspect.getdoc(baseline_func)
             if doc:
@@ -146,14 +150,12 @@ def get_baseline_operator_info(op_name: str, namespace: str, baseline_func=None)
 
             try:
                 info["baseline_code"] = inspect.getsource(baseline_func)
-            except (OSError, TypeError):
-                info["baseline_code"] = f"# Source code not available for {op_name}"
-        except Exception:
-            info["signatures"] = f"- `{op_name}`: (See {namespace} documentation)"
-            info["input_args"] = f"(See {namespace} documentation for parameter details)"
+            except (OSError, TypeError) as exc:
+                raise ValueError(f"Cannot obtain baseline source for {namespace}::{op_name}") from exc
+        except Exception as exc:
+            raise ValueError(f"Cannot obtain baseline contract for {namespace}::{op_name}") from exc
     else:
-        info["signatures"] = f"- `{op_name}`: (See {namespace} documentation)"
-        info["input_args"] = f"(See {namespace} documentation for parameter details)"
+        raise ValueError(f"Missing baseline function for {namespace}::{op_name}")
 
     return info
 
@@ -163,10 +165,7 @@ def get_operator_info(op_name: str, namespace: str) -> dict:
     info = {"signatures": "", "impl_info": "", "input_args": ""}
 
     if namespace in ("vllm13", "cublas"):
-        info["signatures"] = f"- `{op_name}`: (See {namespace} documentation)"
-        info["impl_info"] = f"- `{op_name}`"
-        info["input_args"] = f"(See {namespace} documentation for parameter details)"
-        return info
+        raise ValueError(f"{namespace}::{op_name} requires its actual baseline function")
 
     loader, impl_info_loader = get_loaders()
     try:
@@ -188,10 +187,7 @@ def get_operator_info(op_name: str, namespace: str) -> dict:
             first_schema = next(iter(api_info.schemas.values()))
             info["input_args"] = f"```\n{first_schema}\n```"
     except Exception as e:
-        print(f"Warning: Could not get info for {namespace}::{op_name}: {e}")
-        info["signatures"] = f"(Could not load schema for {op_name})"
-        info["impl_info"] = f"- `{op_name}`"
-        info["input_args"] = "(See documentation)"
+        raise ValueError(f"Cannot obtain schema for {namespace}::{op_name}") from e
 
     return info
 
@@ -210,6 +206,8 @@ def render_prompt(template: str, operator: str, full_name: str, op_info: dict,
     prompt = prompt.replace("{{REFERENCE_CODE}}", "")
     # Device-agnostic: inject device env var name
     prompt = prompt.replace("{{DEVICE_ENV}}", get_device_env_var())
+    if re.search(r"\{\{[A-Z][A-Z0-9_]*\}\}", prompt):
+        raise ValueError(f"Unresolved prompt placeholder for {full_name}")
     return prompt
 
 
@@ -224,6 +222,23 @@ def generate_prompts_for_dataset(
     """Generate prompt files for all operators in a dataset."""
     if dataset not in DATASET_NAMES:
         raise ValueError(f"Unknown dataset: {dataset}. Available: {DATASET_NAMES}")
+
+    # KernelGenBench's H20 prompts must be generated from the actual operator
+    # wrappers, registrations and tests. Never fall back to a generic ATen
+    # template or an unfilled documentation reference for another namespace.
+    if dataset.startswith("KernelGenBench"):
+        if template_dir.resolve() != (SCRIPT_DIR / "templates").resolve():
+            raise ValueError("H20 contract prompts do not accept a custom template directory")
+        from h20_prompt_builder import build_prompts
+        flat_ops = _get_flat_ops(dataset)
+        if dataset == "KernelGenBench" and not operators:
+            from kernelgenbench.dataset.kernel_list import KERNELGENBENCH_OPERATOR_NAMES
+            expected = set(KERNELGENBENCH_OPERATOR_NAMES)
+            if set(flat_ops) != expected:
+                raise ValueError(f"Operator inventory mismatch: missing={sorted(expected - set(flat_ops))}, "
+                                 f"unexpected={sorted(set(flat_ops) - expected)}")
+        build_prompts(flat_ops, output_dir, operators, force, python_path)
+        return
 
     # Pre-load all templates (keyed by namespace)
     # Device-specific templates take priority over generic ones

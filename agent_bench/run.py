@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import time
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from collections import deque
@@ -93,6 +94,22 @@ def load_ops_from_prompts(prompts_dir: Path, namespace: str, dataset: str = None
     return ops
 
 
+def validate_prompt_inventory(dataset: str, ops: list[str]):
+    """Do not silently run an incomplete full benchmark after a file is lost."""
+    from kernelgenbench.dataset.kernel_list import KERNELGENBENCH_OPERATOR_NAMES
+    expected = set(KERNELGENBENCH_OPERATOR_NAMES)
+    namespaces = {"KernelGenBench-aten": {"aten"}, "KernelGenBench-vllm": {"vllm13"},
+                  "KernelGenBench-cublas": {"cublas"}, "KernelGenBench-nocublas": {"aten", "vllm13"}}
+    if dataset in namespaces:
+        expected = {op for op in expected if op.split("::", 1)[0] in namespaces[dataset]}
+    elif dataset != "KernelGenBench":
+        raise ValueError(f"Unsupported KernelGenBench dataset: {dataset}")
+    actual = set(ops)
+    if actual != expected or len(ops) != len(actual):
+        raise ValueError(f"Prompt inventory mismatch: missing={sorted(expected - actual)}, "
+                         f"unexpected={sorted(actual - expected)}")
+
+
 def kill_process(handle: dict):
     """Kill a process and its process group."""
     proc = handle.get("proc")
@@ -132,10 +149,22 @@ def kill_process(handle: dict):
 class Progress:
     """Manages progress.json with real-time updates."""
 
-    def __init__(self, path: Path, dataset: str):
+    def __init__(self, path: Path, dataset: str, resume: bool = False,
+                 expected_operators: list[str] | None = None):
         self.path = path
+        if resume and path.exists():
+            self.data = json.loads(path.read_text())
+            if self.data.get("dataset") != dataset:
+                raise ValueError("Cannot resume progress for a different dataset")
+            self.data["expected_operators"] = sorted(set(self.data.get("expected_operators", []))
+                                                     | set(expected_operators or []))
+            self.data["end_time"] = None
+            self._recount()
+            self._save()
+            return
         self.data = {
             "dataset": dataset,
+            "expected_operators": list(expected_operators or []),
             "start_time": datetime.now(timezone.utc).isoformat(),
             "end_time": None,
             "summary": {
@@ -193,8 +222,11 @@ class Progress:
     def _save(self):
         """Write progress to disk."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path, "w") as f:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                         delete=False) as f:
             json.dump(self.data, f, indent=2, ensure_ascii=False)
+            temp_path = f.name
+        os.replace(temp_path, self.path)
 
 
 def run(args):
@@ -226,6 +258,9 @@ def run(args):
                 logger.info(f"Auto-detected method from run config: {method_name}")
     method = get_method(method_name)
     logger.info(f"Using method: {method.name}")
+    if method.name in {"normal_cc", "naive_cc", "normal_opencode", "naive_opencode"}:
+        from agent_isolation import check_isolation
+        check_isolation(config)
 
     # Paths
     prompts_dir = SCRIPT_DIR / config.get("paths", {}).get("prompts", "prompts")
@@ -260,7 +295,19 @@ def run(args):
     # Filter operators if specified (exact match on operator name)
     if args.op:
         filter_ops = set(args.op.split(","))
-        ops = [op for op in ops if op in filter_ops or op.split("::")[-1] in filter_ops]
+        ops = [op for op in ops if op in filter_ops or op.replace("::", "__") in filter_ops
+               or op.split("::")[-1] in filter_ops]
+
+    if not ops:
+        raise ValueError(f"No operators selected for dataset {dataset}")
+    if is_kgb:
+        if not args.op:
+            validate_prompt_inventory(dataset, ops)
+        # Dynamic prompts require their source manifest; fixed Claude Code
+        # prompts are committed snapshots and do not use the generator manifest.
+        if method.name != "normal_cc":
+            from h20_prompt_builder import validate_prompt_set
+            validate_prompt_set(dataset_prompts_dir, ops)
 
     logger.info(f"Loaded {len(ops)} operators for dataset {dataset}")
 
@@ -303,7 +350,8 @@ def run(args):
     )
 
     # Initialize progress
-    progress = Progress(run_dir / "progress.json", dataset)
+    progress = Progress(run_dir / "progress.json", dataset, resume=bool(args.resume),
+                        expected_operators=ops)
 
     # Check existing kernels (for resume)
     existing_kernels = set()
@@ -315,7 +363,7 @@ def run(args):
 
         for f in kernels_dir.glob("*.py"):
             stem = f.stem
-            if stem not in force_rerun:
+            if not ({stem, stem.replace("__", "::", 1), stem.split("__", 1)[-1]} & force_rerun):
                 existing_kernels.add(stem)
         logger.info(f"Found {len(existing_kernels)} existing kernels (skipping)")
         if force_rerun:
@@ -337,7 +385,7 @@ def run(args):
     max_retries = config.get("agent", {}).get("max_retries", 3)
     poll_interval = config.get("poll_interval", 10)
 
-    # Running tasks: {op_name: (handle, gpu_id, attempt, full_name, start_time)}
+    # Running tasks are keyed by the full operator name to avoid namespace collisions.
     running: dict[str, tuple] = {}
 
     # Graceful shutdown
@@ -369,31 +417,47 @@ def run(args):
 
             if not prompt_path.exists():
                 logger.warning(f"Prompt not found: {prompt_path}")
+                progress.add_operator(full_name, gpu_id, attempt + 1)
+                progress.update_operator(full_name, status="failed",
+                                         failure_kind="missing_prompt",
+                                         end_time=datetime.now(timezone.utc).isoformat(),
+                                         error=f"Prompt not found: {prompt_path}")
                 device_mgr.release(gpu_id)
                 continue
 
-            workspace_dir = workspaces_dir / op_name
+            safe_name = full_name.replace("::", "__") if is_kgb else op_name
+            workspace_dir = workspaces_dir / safe_name
+            if attempt:
+                workspace_dir = workspace_dir / "attempts" / str(attempt + 1)
 
             try:
                 handle = method.launch(
-                    operator=op_name,
+                    operator=full_name if is_kgb else op_name,
                     prompt_path=prompt_path,
                     workspace_dir=workspace_dir,
                     gpu_id=gpu_id,
                     config=config,
                 )
-                running[op_name] = (handle, gpu_id, attempt, full_name, time.time(), workspace_dir)
-                progress.add_operator(op_name, gpu_id, attempt + 1)
+                running[full_name] = (handle, gpu_id, attempt, full_name, time.time(), workspace_dir)
+                progress.add_operator(full_name, gpu_id, attempt + 1)
                 logger.info(f"Launched {method.name} for {op_name} (GPU={gpu_id})")
             except Exception as e:
                 logger.error(f"Failed to launch agent for {op_name}: {e}")
                 device_mgr.release(gpu_id)
+                progress.add_operator(full_name, gpu_id, attempt + 1)
                 if attempt + 1 < max_retries:
                     queue.append((full_name, op_name, attempt + 1))
+                    progress.update_operator(full_name, status="retrying", error=f"Launch failed: {e}")
+                else:
+                    progress.update_operator(full_name, status="failed",
+                                             failure_kind="launch_error",
+                                             end_time=datetime.now(timezone.utc).isoformat(),
+                                             error=f"Launch failed: {e}")
 
         # Check running tasks
-        for op_name in list(running.keys()):
-            handle, gpu_id, attempt, full_name, start_time, workspace_dir = running[op_name]
+        for task_name in list(running.keys()):
+            handle, gpu_id, attempt, full_name, start_time, workspace_dir = running[task_name]
+            op_name = full_name.split("::")[-1]
             elapsed = time.time() - start_time
             proc = method.get_process(handle)
 
@@ -401,23 +465,31 @@ def run(args):
             if timeout and proc.poll() is None and elapsed > timeout:
                 logger.error(f"[TIMEOUT] {op_name} after {timeout}s")
                 kill_process(handle)
+                from timeout_candidates import snapshot_candidate
+                try:
+                    candidate = snapshot_candidate(workspace_dir, run_dir, full_name, attempt + 1)
+                except (OSError, ValueError, RuntimeError) as e:
+                    logger.warning("Could not preserve timeout candidate for %s: %s", full_name, e)
+                    candidate = None
                 device_mgr.release(gpu_id)
-                del running[op_name]
+                del running[task_name]
 
                 # Retry timeout cases
                 if attempt + 1 < max_retries:
                     logger.warning(f"[RETRY] {op_name} after timeout (attempt {attempt + 1})")
                     queue.append((full_name, op_name, attempt + 1))
                     progress.update_operator(
-                        op_name,
+                        full_name,
                         status="retrying",
+                        timeout_candidate=candidate,
                         duration_seconds=round(elapsed),
                         error=f"Timeout after {timeout}s, retrying...",
                     )
                 else:
                     progress.update_operator(
-                        op_name,
+                        full_name,
                         status="timeout",
+                        timeout_candidate=candidate,
                         duration_seconds=round(elapsed),
                         end_time=datetime.now(timezone.utc).isoformat(),
                         error=f"Timeout after {timeout}s (max retries reached)",
@@ -427,7 +499,7 @@ def run(args):
             # Check if completed
             if proc.poll() is not None:
                 device_mgr.release(gpu_id)
-                del running[op_name]
+                del running[task_name]
 
                 # Finish and extract result
                 result = method.finish(
@@ -437,15 +509,21 @@ def run(args):
                     config=config,
                 )
 
-                if result.code:
+                failure_kind = (getattr(result, "metadata", None) or {}).get("failure_kind")
+                if failure_kind:
+                    progress.update_operator(full_name, status="failed", failure_kind=failure_kind,
+                                             duration_seconds=round(elapsed),
+                                             end_time=datetime.now(timezone.utc).isoformat(),
+                                             error=result.metadata.get("error", "Agent failed"))
+                elif result.code:
                     # Save kernel to unified directory
-                    saved_name = full_name.replace("::", "__") if is_kgb else op_name
-                    kernel_path = kernels_dir / f"{saved_name}.py"
+                    safe_name = full_name.replace("::", "__") if is_kgb else op_name
+                    kernel_path = kernels_dir / f"{safe_name}.py"
                     kernel_path.write_text(result.code)
 
                     logger.info(f"[SUCCESS] {op_name} ({elapsed:.0f}s)")
                     progress.update_operator(
-                        op_name,
+                        full_name,
                         status="completed",
                         duration_seconds=round(elapsed),
                         end_time=datetime.now(timezone.utc).isoformat(),
@@ -456,11 +534,11 @@ def run(args):
                     if attempt + 1 < max_retries:
                         logger.warning(f"[RETRY] {op_name} (attempt {attempt + 1})")
                         queue.append((full_name, op_name, attempt + 1))
-                        progress.update_operator(op_name, status="retrying")
+                        progress.update_operator(full_name, status="retrying")
                     else:
                         logger.error(f"[FAILED] {op_name} - no code extracted")
                         progress.update_operator(
-                            op_name,
+                            full_name,
                             status="failed",
                             duration_seconds=round(elapsed),
                             end_time=datetime.now(timezone.utc).isoformat(),
@@ -472,18 +550,19 @@ def run(args):
 
     # Handle shutdown
     if shutdown_requested:
-        for op_name, (handle, gpu_id, attempt, full_name, start_time, workspace_dir) in running.items():
+        for task_name, (handle, gpu_id, attempt, full_name, start_time, workspace_dir) in running.items():
             kill_process(handle)
             device_mgr.release(gpu_id)
             progress.update_operator(
-                op_name,
+                full_name,
                 status="cancelled",
                 end_time=datetime.now(timezone.utc).isoformat(),
                 duration_seconds=round(time.time() - start_time),
             )
 
     device_mgr.release_all()
-    progress.finalize()
+    if not shutdown_requested:
+        progress.finalize()
 
     # Restore terminal
     os.system("stty sane 2>/dev/null")

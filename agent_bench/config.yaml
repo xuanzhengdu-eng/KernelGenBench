@@ -21,6 +21,8 @@ agent:
   timeout: 1800          # per-operator timeout (seconds)
   max_retries: 1         # one attempt only; do not retry on failure
   budget: 50.0           # per-operator budget (USD, claude only)
+  temp_isolation: bwrap  # each agent gets its own /tmp; see H20 setup docs
+  bwrap_bin: bwrap       # binary path (or name on PATH)
 
 # Device configuration
 # Device type is auto-detected (CUDA, NPU, MUSA, Iluvatar, Hygon DCU, MetaX).

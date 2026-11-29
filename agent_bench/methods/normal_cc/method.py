@@ -119,12 +119,12 @@ class NormalCCMethod(BaseMethod):
         instructions = instructions.replace("{{DEVICE_ENV}}", get_device_env_var())
 
         # Replace output section with method-specific instructions
-        enhanced_prompt = self._replace_output_section(base_prompt, instructions)
+        enhanced_prompt = self._replace_output_section(self._prepare_base_prompt(base_prompt, gpu_id), instructions)
 
         # Replace any remaining GPU_ID placeholders in the base prompt
         enhanced_prompt = enhanced_prompt.replace("{{GPU_ID}}", str(gpu_id))
 
-        return enhanced_prompt
+        return self._validate_final_prompt(enhanced_prompt)
 
     def _read_fixed_prompt(self, prompt_path: Path, operator: str, gpu_id: int) -> str:
         """Load the frozen Claude Code prompt and bind device and tool path."""
@@ -208,7 +208,9 @@ class NormalCCMethod(BaseMethod):
         stdout_file = open(stdout_path, "w")
         stderr_file = open(log_path, "w")
 
+        from agent_isolation import isolate_command
         try:
+            cmd = isolate_command(cmd, workspace_dir, config, env)
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(workspace_dir),
@@ -255,6 +257,13 @@ class NormalCCMethod(BaseMethod):
         except Exception:
             pass
 
+        event = self._read_final_event(stdout_path)
+        proc = handle["proc"]
+        if event is None or event.get("is_error") or proc.returncode not in (0, None):
+            detail = (str(event.get("result", ""))[:1000] if event else "Missing final Claude Code result")
+            return MethodResult(code=None, metadata={"method": "normal_cc", "failure_kind": "agent_error",
+                                                      "error": detail})
+
         # Extract code from output
         code = self._extract_code(stdout_path)
 
@@ -283,7 +292,23 @@ class NormalCCMethod(BaseMethod):
         Looks for the last ```python ... ``` block in the result.
         """
         try:
-            result_text = ""
+            event = self._read_final_event(output_path)
+            result_text = event.get("result", "") if event else ""
+            if not result_text:
+                return None
+
+            # Extract the LAST Python code block (which should be the final version)
+            code_matches = re.findall(r"```python\s*(.*?)\s*```", result_text, re.DOTALL)
+            if code_matches:
+                return code_matches[-1].strip()
+
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to extract code: {e}")
+            return None
+
+    def _read_final_event(self, output_path: Path) -> dict | None:
+        try:
             with open(output_path, "r", errors="replace") as f:
                 for line in f:
                     line = line.strip()
@@ -292,23 +317,13 @@ class NormalCCMethod(BaseMethod):
                     try:
                         event = json.loads(line)
                         if event.get("type") == "result":
-                            result_text = event.get("result", "")
-                            break
+                            return event
                     except json.JSONDecodeError:
                         continue
 
-            if not result_text:
-                return None
-
-            # Extract the LAST Python code block (which should be the final version)
-            code_matches = re.findall(r"```python\s*(.*?)\s*```", result_text, re.DOTALL)
-            if code_matches:
-                # Return the last code block
-                return code_matches[-1].strip()
-
             return None
         except Exception as e:
-            logger.warning(f"Failed to extract code: {e}")
+            logger.warning(f"Failed to read final agent result: {e}")
             return None
 
     def get_process(self, handle: Any) -> subprocess.Popen:

@@ -44,7 +44,7 @@ DEFAULT_TEST_MODULES = {
 }
 
 
-def get_test_modules(dataset: str, config: dict = None) -> list[str]:
+def get_test_modules(dataset: str, config: dict = None, operator: str = None) -> list[str]:
     """Get test module path(s) for dataset.
 
     Args:
@@ -62,15 +62,37 @@ def get_test_modules(dataset: str, config: dict = None) -> list[str]:
         test_modules = config.get("test_modules", {})
         if dataset in test_modules:
             val = test_modules[dataset]
-            if isinstance(val, list):
-                return [str(PROJECT_ROOT / m) for m in val]
-            return [str(PROJECT_ROOT / val)]
+            modules = val if isinstance(val, list) else [val]
+        else:
+            modules = DEFAULT_TEST_MODULES.get(dataset)
+    else:
+        modules = DEFAULT_TEST_MODULES.get(dataset)
+    if modules is None:
+        raise ValueError(f"No test module configured for dataset: {dataset}")
+    paths = [PROJECT_ROOT / m for m in modules]
+    if not operator or not dataset.startswith("KernelGenBench"):
+        return [str(p) for p in paths]
 
-    # Fall back to defaults
-    if dataset in DEFAULT_TEST_MODULES:
-        return [str(PROJECT_ROOT / m) for m in DEFAULT_TEST_MODULES[dataset]]
-
-    raise ValueError(f"No test module configured for dataset: {dataset}")
+    namespace, separator, name = operator.partition("::")
+    if not separator or namespace not in {"aten", "vllm13", "cublas"} or not name.isidentifier():
+        raise ValueError(f"Expected a qualified KernelGenBench operator: {operator!r}")
+    root = PROJECT_ROOT / "src/kernelgenbench/accuracy"
+    builtin = {
+        (root / "test_ops_with_benchmark.py").resolve(): "aten",
+        (root / "vllm13").resolve(): "vllm13",
+        (root / "cublas").resolve(): "cublas",
+    }
+    selected = []
+    for path in paths:
+        category = builtin.get(path.resolve())
+        if category is None:
+            # A custom test module is an explicit configuration choice.
+            selected.append(path)
+        elif category == namespace:
+            selected.append(path if category == "aten" else path / f"test_{name}.py")
+    if not selected:
+        raise ValueError(f"No configured test module for {operator} in {dataset}")
+    return [str(path) for path in selected]
 
 
 def get_test_module(dataset: str, config: dict = None) -> str:

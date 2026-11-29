@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ["KERNELGENBENCH_USE_DYNAMIC_IMPL_INFO"] = "1"
 import argparse
 import json
@@ -301,7 +302,7 @@ class PassAtKTester:
         for op_name, api_info in remaining_operators.items():
             # op_name format: "aten::add"
             namespace, kernel_name = op_name.split("::", 1)
-            file_name = f"test_accuracy_{op_name}.py"
+            file_name = f"{op_name}.py" if self.test_type == "triton" else f"test_accuracy_{op_name}.py"
 
             if Path(round_dir / file_name).exists():
                 logger.info(f"Skipping already existing test for {op_name}")
@@ -312,7 +313,7 @@ class PassAtKTester:
 
             # Choose impl_info based on test_type
             if self.test_type == "triton":
-                impl_info_arg = self.adapter.get_impl_info(kernel_name)
+                impl_info_arg = self.adapter.get_impl_info(op_name)
             else:  # accuracy or performance
                 impl_info_arg = api_info
 
@@ -367,8 +368,17 @@ class PassAtKTester:
         generation_results = []
         saved_count = 0
         
-        for idx, (generated_code, name, sample_id) in enumerate(generated_codes):
-            full_name = api_names[idx]
+        names_to_operators = {}
+        for arg, op in zip(gen_args, api_names):
+            if arg.op_name in names_to_operators:
+                raise ValueError(f"Ambiguous generation identity: {arg.op_name}")
+            names_to_operators[arg.op_name] = op
+        seen_names = set()
+        for generated_code, name, sample_id in generated_codes:
+            if name not in names_to_operators or name in seen_names:
+                raise ValueError(f"Unexpected or duplicate generation identity: {name}")
+            seen_names.add(name)
+            full_name = names_to_operators[name]
 
             result_entry = {
                 "operator": full_name,
@@ -396,19 +406,20 @@ class PassAtKTester:
                 result_entry["error"] = "Empty or invalid generated code"
             
             generation_results.append(result_entry)
-        
+
+        for name in names_to_operators.keys() - seen_names:
+            full_name = names_to_operators[name]
+            generation_results.append({
+                "operator": full_name, "test_file_name": f"{full_name}.py",
+                "success": False, "error": "No generation result returned", "code_length": 0,
+            })
+
         round_summary_path = round_dir / "generation_summary.json"
         if round_summary_path.exists():
             exist_summary = json.load(open(round_summary_path, "r"))
-            generation_results = exist_summary.get("results", []) + generation_results
-            # Remove duplicates based on operator name
-            seen_ops = set()
-            unique_results = []
-            for res in generation_results:
-                if res["operator"] not in seen_ops:
-                    unique_results.append(res)
-                    seen_ops.add(res["operator"])
-            generation_results = unique_results
+            merged = {res["operator"]: res for res in exist_summary.get("results", [])}
+            merged.update({res["operator"]: res for res in generation_results})
+            generation_results = list(merged.values())
 
         # Calculate statistics
         total = len(generation_results)
@@ -523,9 +534,9 @@ class PassAtKTester:
             if not test_file_path.exists() and self.test_type != "triton":
                 logger.warning(f"Missing test file: {test_file_path}")
                 continue
-            verify_result_path = Path(test_file_path).parent.parent / "verification" / f"log_{round_idx}" / "result.json"
+            verify_result_path = self.output_dir / "verification" / f"log_{round_idx}" / "result.json"
             if verify_result_path.exists():
-                logger.info(f"Skipping already verified test for {op_name}")
+                # Reuse only an existing report for this operator.
                 # check previous result
                 with open(verify_result_path, "r") as f:
                     reports = json.load(f)
@@ -535,11 +546,13 @@ class PassAtKTester:
                     if report["op_name"] == op_name:
                         current_report = report
                         self.store_verify_result(op_name, round_idx, current_report)
-                if current_report.get("success", False):
-                    logger.info(f"Test already passed for {op_name}")
-                    exist_newly_passed.add(op_name)
-                    self.passed_operators.add(op_name)
-                continue
+                if current_report:
+                    logger.info(f"Skipping already verified test for {op_name}")
+                    if current_report.get("success", False):
+                        logger.info(f"Test already passed for {op_name}")
+                        exist_newly_passed.add(op_name)
+                        self.passed_operators.add(op_name)
+                    continue
 
             verify_req = self.create_triton_kernel_verify_args(
                 kernel_path,
@@ -564,7 +577,10 @@ class PassAtKTester:
         
         # Collect newly passed operators and store verify results
         newly_passed = set()
-        for result, op_name in zip(results, op_names):
+        for result in results:
+            op_name = result.op_name
+            if op_name not in op_names:
+                raise ValueError(f"Unexpected verification identity: {op_name}")
             # Load and store the detailed test report from file
             kernel_name = op_name.split("::")[-1]
             # verify_result_path = self.output_dir / "verification" / f"log_{round_idx}" / f"test_report_{kernel_name}.json"

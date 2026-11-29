@@ -15,6 +15,7 @@
 """Base class for agent methods."""
 
 import subprocess
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,27 @@ class BaseMethod(ABC):
     """
 
     name: str = "base"
+
+    def _prepare_base_prompt(self, prompt: str, gpu_id: int) -> str:
+        """Bind the official H20 template's GPU fields to the assigned device."""
+        if not re.search(r"^- \*\*Full Name\*\*: (?:aten|vllm13|cublas)::", prompt, re.MULTILINE):
+            return prompt
+        if not isinstance(gpu_id, int) or gpu_id < 0:
+            raise ValueError(f"Invalid assigned GPU ID: {gpu_id!r}")
+        from device_manager import get_device_env_var
+        env = get_device_env_var()
+        label = "- **GPU ID**: 0"
+        command = f"`{env}=0`"
+        if prompt.count(label) != 1 or prompt.count(command) != 1:
+            raise ValueError("Official template GPU fields missing or ambiguous")
+        return prompt.replace(label, f"- **GPU ID**: {gpu_id}", 1).replace(command, f"`{env}={gpu_id}`", 1)
+
+    def _validate_final_prompt(self, prompt: str) -> str:
+        if re.search(r"^- \*\*Full Name\*\*: (?:aten|vllm13|cublas)::", prompt, re.MULTILINE):
+            unresolved = re.findall(r"\{\{[A-Z][A-Z0-9_]*\}\}", prompt)
+            if unresolved:
+                raise ValueError(f"Unresolved prompt placeholders: {unresolved}")
+        return prompt
 
     @abstractmethod
     def launch(

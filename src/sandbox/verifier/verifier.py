@@ -78,6 +78,7 @@ class VerifyRequest:
     source: List[Source]
     test_func: List[str | None] | None = None
     test_func_mark: str | None = None
+    test_modules: List[str] | None = None
 
 import logging
 from .utils import CustomRichHandler, generate_speedup_html
@@ -251,12 +252,11 @@ class Verifier:
             with open(os.path.join(log_dir, "result.json"), "r") as f:
                 existing_result = json.load(f)
                 existing_result = [VerifyResult(**r) for r in existing_result]
-            # merge existing result with new result, avoid duplicate by op_name
-            existing_op_names = set(r.op_name for r in existing_result)
-            for r in result:
-                if r.op_name not in existing_op_names:
-                    existing_result.append(r)
-            result = existing_result
+            # The latest run replaces earlier results for the same operator.
+            # Retain other operators when a subset is re-verified.
+            merged = {r.op_name: r for r in existing_result}
+            merged.update({r.op_name: r for r in result})
+            result = list(merged.values())
         summary = {
             "total": len(result),
             "passed": sum(1 for r in result if r.success is True),
@@ -403,7 +403,10 @@ class Verifier:
         # Only set device visibility if manage_device_visibility is enabled
         # When running under VerifierServer, this should be False as the server manages visibility
         if self.config.manage_device_visibility:
-            os.environ[get_visible_devices_env()] = str(device_id)
+            env_name = get_visible_devices_env()
+            inherited = os.environ.get(env_name)
+            devices = [item.strip() for item in inherited.split(",")] if inherited is not None else None
+            os.environ[env_name] = devices[device_id] if devices is not None else str(device_id)
         ctx = mp.get_context("spawn")
         for verifyrequest in task_collections:
             p  = ctx.Process(target=self._verify, kwargs={
@@ -445,6 +448,13 @@ class Verifier:
         check_result = []
         # if device_count > 1 and len(name_source_maps) > 1:
         total_tasks = len(name_source_maps)
+        if device_count < 1:
+            raise ValueError("device_count must be positive")
+        visible = os.environ.get(get_visible_devices_env())
+        if self.config.manage_device_visibility and visible is not None:
+            devices = [item.strip() for item in visible.split(",")]
+            if any(not item or item == "-1" for item in devices) or device_count > len(devices):
+                raise ValueError(f"device_count={device_count} exceeds valid visible devices {visible!r}")
         task_chunks = [[] for _ in range(device_count)]
         for i, name_source_map in enumerate(name_source_maps):
             task_chunks[i % device_count].append(name_source_map)
@@ -725,10 +735,24 @@ class Verifier:
         source = [s if not s or not os.path.isfile(s) else read_file(s) for s in source]
 
         try:
-            self._init_test_func()    # For external Triton kernel developers, there is no need to initialize kernelgenbench test functions; use this line if running as a benchmark
+            if verifyrequest.test_modules is not None:
+                self.set_modules(verifyrequest.test_modules, mode="accuracy")
+            # vLLM 0.13's env_override accesses this submodule as an attribute;
+            # some torch 2.9 import orders do not load it automatically.
+            if function_name and function_name[0].startswith("vllm13::"):
+                importlib.import_module("torch._inductor.config")
+            self._init_test_func()
         except Exception as e:
             logger.error(f"Init test functions failed: {e}")
-            raise e
+            result = VerifyResult(op_name=function_name[0], success=False,
+                                  traceback=traceback.format_exc(),
+                                  info={"total": 0, "failed": 0, "success": 0,
+                                        "error_kind": "test_initialization"},
+                                  code=source[-1])
+            if result_queue is not None:
+                result_queue.put(result)
+                return
+            return result
         try:
             # Step 2.3: handle DISPATCH_TORCH_LIB environment variable
             _is_torch_op = is_pytorch_op(function_name[0])

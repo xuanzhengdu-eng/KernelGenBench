@@ -101,9 +101,9 @@ class NaiveOpenCodeMethod(BaseMethod):
     def _build_prompt(self, base_prompt: str, gpu_id: int) -> str:
         """Build final prompt with instructions template."""
         instructions = self._load_instructions_template()
-        final_prompt = self._replace_output_section(base_prompt, instructions)
+        final_prompt = self._replace_output_section(self._prepare_base_prompt(base_prompt, gpu_id), instructions)
         final_prompt = final_prompt.replace("{{GPU_ID}}", str(gpu_id))
-        return final_prompt
+        return self._validate_final_prompt(final_prompt)
 
     def launch(
         self,
@@ -151,7 +151,9 @@ class NaiveOpenCodeMethod(BaseMethod):
         stdout_file = open(stdout_path, "w")
         stderr_file = open(log_path, "w")
 
+        from agent_isolation import isolate_command
         try:
+            cmd = isolate_command(cmd, workspace_dir, config, env)
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(workspace_dir),

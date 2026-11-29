@@ -60,7 +60,7 @@ class FixedPromptTests(unittest.TestCase):
              patch.object(method, "_build_enhanced_prompt", side_effect=AssertionError("must not rebuild")), \
              patch("device_manager.get_device_env_var", return_value="CUDA_VISIBLE_DEVICES"):
             handle = method.launch("vllm13::rms_norm", Path("ignored/vllm13__rms_norm.md"), Path(d), 3,
-                                   {"dataset": "KernelGenBench", "agent": {"bin": "claude"}})
+                                   {"dataset": "KernelGenBench", "agent": {"bin": "claude", "temp_isolation": "none"}})
             prompt = (Path(d) / "prompt.md").read_text(encoding="utf-8")
             args, kwargs = spawn.call_args
             self.assertEqual(args[0][2], prompt)
@@ -88,7 +88,7 @@ class FixedPromptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             args = types.SimpleNamespace(config=None, dataset="KernelGenBench", method=None,
                 max_optimize_calls=None, target_speedup=None, resume=None, op="vllm13::rms_norm", device_count=None)
-            config = {"paths": {"prompts": "absent-dynamic-prompts", "runs": d}, "poll_interval": 0, "agent": {}}
+            config = {"paths": {"prompts": "absent-dynamic-prompts", "runs": d}, "poll_interval": 0, "agent": {"temp_isolation": "none"}}
             with patch.object(run, "load_config", return_value=config), patch.object(run, "DeviceManager", Devices), \
                  patch.object(run, "get_method", return_value=Method()) as get_method, patch.object(run.signal, "signal"), \
                  patch.object(run.os, "system"):
@@ -118,7 +118,7 @@ m.main()
         self.assertIn("parent diagnostic", process.stderr)
         self.assertIn("child diagnostic", process.stderr)
 
-    def test_single_verifier_uses_all_three_source_modules(self):
+    def test_single_verifier_uses_only_its_operator_module(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("verify_single_test", AGENT / "tools/verify_single.py")
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
@@ -138,9 +138,8 @@ m.main()
             result=module.verify_single_kernel(code, "vllm13::rms_norm", "KernelGenBench")
         self.assertTrue(result["passed"])
         self.assertEqual(seen["operator"], "vllm13::rms_norm")
-        self.assertEqual(len(seen["modules"]), 3)
-        self.assertTrue(any("accuracy/vllm13" in p.replace("\\", "/") for p in seen["modules"]))
-        self.assertTrue(any("accuracy/cublas" in p.replace("\\", "/") for p in seen["modules"]))
+        self.assertEqual(len(seen["modules"]), 1)
+        self.assertTrue(seen["modules"][0].replace("\\", "/").endswith("accuracy/vllm13/test_rms_norm.py"))
 
 
 if __name__ == "__main__": unittest.main()

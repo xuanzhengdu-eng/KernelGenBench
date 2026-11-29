@@ -127,10 +127,10 @@ class NormalOpenCodeMethod(BaseMethod):
         instructions = instructions.replace("{{DEVICE_ENV}}", get_device_env_var())
 
         # Replace output section with method-specific instructions
-        enhanced_prompt = self._replace_output_section(base_prompt, instructions)
+        enhanced_prompt = self._replace_output_section(self._prepare_base_prompt(base_prompt, gpu_id), instructions)
         enhanced_prompt = enhanced_prompt.replace("{{GPU_ID}}", str(gpu_id))
 
-        return enhanced_prompt
+        return self._validate_final_prompt(enhanced_prompt)
 
     def launch(
         self,
@@ -194,7 +194,9 @@ class NormalOpenCodeMethod(BaseMethod):
         stdout_file = open(stdout_path, "w")
         stderr_file = open(log_path, "w")
 
+        from agent_isolation import isolate_command
         try:
+            cmd = isolate_command(cmd, workspace_dir, config, env)
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(workspace_dir),

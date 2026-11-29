@@ -21,6 +21,11 @@ import json
 import logging
 import os
 import sys
+
+# Each spawned worker may import SciPy/OpenBLAS. Avoid exhausting container
+# thread limits; explicit user settings remain authoritative.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -48,6 +53,34 @@ def load_config(config_path: Path) -> dict:
         sys.exit(1)
     with open(config_path) as f:
         return yaml.safe_load(f)
+
+
+def get_run_scope(run_dir: Path, operators: list[str] | None):
+    """Return the known task denominator and whether generation finished."""
+    progress_file = run_dir / "progress.json"
+    if not progress_file.exists():
+        return None, False, []
+    progress = json.loads(progress_file.read_text())
+    known = progress.get("expected_operators") or (
+        list(progress.get("operators", {})) if progress.get("end_time") else None)
+    scope = set(known) if known is not None else None
+    if scope is not None and operators:
+        filters = set(operators)
+        scope = {name for name in scope if name in filters or
+                 name.replace("::", "__") in filters or
+                 name.split("::", 1)[-1] in filters}
+    records = progress.get("operators", {})
+    issues = []
+    if scope is not None:
+        for name in sorted(scope):
+            record = records.get(name)
+            if record is None:
+                issues.append({"operator": name, "kind": "missing_generation_record"})
+            elif record.get("failure_kind"):
+                issues.append({"operator": name, "kind": record["failure_kind"]})
+            elif record.get("status") not in {"completed", "failed", "timeout"}:
+                issues.append({"operator": name, "kind": "generation_not_terminal"})
+    return scope, bool(progress.get("end_time")), issues
 
 
 def verify_kernels(
@@ -79,9 +112,6 @@ def verify_kernels(
 
     # Get test modules
     test_modules = get_test_modules(dataset, config)
-    for m in test_modules:
-        if not Path(m).exists():
-            raise ValueError(f"Test module not found: {m}")
 
     # Setup environment
     os.environ["DISPATCH_TORCH_LIB"] = "1"
@@ -134,6 +164,10 @@ def verify_kernels(
         with open(kernel_file) as f:
             kernel_code = f.read()
 
+        selected_modules = get_test_modules(dataset, config, full_name)
+        for module in selected_modules:
+            if not Path(module).exists():
+                raise ValueError(f"Test module not found for {full_name}: {module}")
         verify_req = VerifyRequest(
             source=[Source(
                 source=kernel_code,
@@ -141,16 +175,24 @@ def verify_kernels(
                 namespace=""
             )],
             test_func=None,
+            test_modules=selected_modules,
         )
         verify_requests.append(verify_req)
         op_names.append(op_name)
 
     if not verify_requests:
         logger.warning("No kernels to verify")
+        scope, run_complete, generation_errors = get_run_scope(run_dir, operators)
         return {
             "run_name": run_dir.name,
             "dataset": dataset,
-            "summary": {"total": 0, "passed": 0, "failed": 0, "pass_rate": "0%"},
+            "summary": {"total": 0, "passed": 0, "failed": 0, "errors": 0,
+                        "not_verified": 0, "pass_rate": "0%", "pass_rate_verified": "0%",
+                        "expected_tasks": len(scope) if scope is not None else None,
+                        "missing_submissions": sorted(scope) if scope is not None else None,
+                        "generation_errors": generation_errors,
+                        "unreported_results": [], "run_complete": run_complete,
+                        "overall_pass_rate": "0.0%" if scope and run_complete and not generation_errors else None},
             "operators": {},
         }
 
@@ -167,17 +209,31 @@ def verify_kernels(
     operators_results = {}
     passed = 0
     failed = 0
+    errors = 0
+    not_verified = 0
+    requested_names = {r.source[0].function_name for r in verify_requests}
 
     for result in results:
         # Use full op_name (e.g., "aten::add") as key to avoid namespace collisions
         result_op = result.op_name
+        if result_op not in requested_names:
+            logger.warning("Ignoring unexpected verifier result for %s", result_op)
+            continue
+        if result_op in operators_results:
+            raise ValueError(f"Duplicate verifier result: {result_op}")
 
+        error_kind = (result.info or {}).get("error_kind")
+        total_tests = result.info.get("total", 0) if result.info else 0
+        status = ("error" if error_kind else "not_verified" if not total_tests else
+                  "passed" if result.success else "failed")
         op_result = {
-            "status": "passed" if result.success else "failed",
-            "total_tests": result.info.get("total", 0) if result.info else 0,
+            "status": status,
+            "total_tests": total_tests,
             "passed_tests": result.info.get("success", 0) if result.info else 0,
             "failed_tests": result.info.get("failed", 0) if result.info else 0,
         }
+        if error_kind:
+            op_result["error_kind"] = error_kind
 
         if not result.success and result.traceback:
             # Truncate traceback
@@ -188,13 +244,24 @@ def verify_kernels(
 
         operators_results[result_op] = op_result
 
-        if result.success:
+        if status == "error":
+            errors += 1
+        elif status == "not_verified":
+            not_verified += 1
+        elif status == "passed":
             passed += 1
         else:
             failed += 1
 
-    total = len(results)
+    total = len(operators_results)
     pass_rate = f"{passed / total * 100:.1f}%" if total > 0 else "0%"
+    unreported = sorted(requested_names - set(operators_results))
+    scope, run_complete, generation_errors = get_run_scope(run_dir, operators)
+    missing_submissions = sorted(scope - requested_names) if scope is not None else None
+    unexpected_submissions = sorted(requested_names - scope) if scope is not None else None
+    overall = (f"{passed / len(scope) * 100:.1f}%" if scope and run_complete and not unreported
+               and not unexpected_submissions and not errors and not not_verified and not generation_errors
+               else None)
 
     return {
         "run_name": run_dir.name,
@@ -204,7 +271,17 @@ def verify_kernels(
             "total": total,
             "passed": passed,
             "failed": failed,
+            "errors": errors,
+            "not_verified": not_verified,
             "pass_rate": pass_rate,
+            "pass_rate_verified": pass_rate,
+            "expected_tasks": len(scope) if scope is not None else None,
+            "missing_submissions": missing_submissions,
+            "unexpected_submissions": unexpected_submissions,
+            "generation_errors": generation_errors,
+            "unreported_results": unreported,
+            "run_complete": run_complete,
+            "overall_pass_rate": overall,
         },
         "operators": operators_results,
     }

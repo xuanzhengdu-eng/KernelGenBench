@@ -34,6 +34,10 @@ import logging
 import os
 import shutil
 import sys
+
+# Spawned verification workers may each load SciPy/OpenBLAS.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import tempfile
 from pathlib import Path
 
@@ -47,45 +51,10 @@ PROJECT_ROOT = AGENT_BENCH_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(AGENT_BENCH_DIR))
+
 from test_modules import get_test_modules
 
 logger = logging.getLogger(__name__)
-
-# Default test module paths - can be overridden via config
-DEFAULT_TEST_MODULES = {
-    "KernelGenBench": "src/kernelgenbench/accuracy/test_ops_with_benchmark.py",
-    "KernelGenBench-aten": "src/kernelgenbench/accuracy/test_ops_with_benchmark.py",
-    "KernelGenBench-vllm": "src/kernelgenbench/accuracy/vllm13/",
-    "KernelGenBench-cublas": "src/kernelgenbench/accuracy/cublas/",
-    "KernelGenBench-nocublas": "src/kernelgenbench/accuracy/test_ops_with_benchmark.py",
-}
-
-
-def get_test_module(dataset: str, config: dict = None) -> str:
-    """Get test module path for dataset.
-
-    Args:
-        dataset: Dataset name (KernelGenBench)
-        config: Optional config dict with custom test_modules mapping
-
-    Returns:
-        Absolute path to test module
-
-    Raises:
-        ValueError: If no test module configured for dataset
-    """
-    # Check config first
-    if config:
-        test_modules = config.get("test_modules", {})
-        if dataset in test_modules:
-            return str(PROJECT_ROOT / test_modules[dataset])
-
-    # Fall back to defaults
-    if dataset in DEFAULT_TEST_MODULES:
-        return str(PROJECT_ROOT / DEFAULT_TEST_MODULES[dataset])
-
-    raise ValueError(f"No test module configured for dataset: {dataset}")
-
 
 def _extract_avg_speedup(speedup_list):
     """Extract geometric mean speedup from speedup results list.
@@ -155,9 +124,15 @@ def verify_single_kernel(
     with open(code_path) as f:
         kernel_code = f.read()
 
-    # Get test module
+    # Resolve the same per-operator test modules as the batch verifier.
+    if "::" in operator:
+        full_name = operator
+    else:
+        namespace = {"KernelGenBench-vllm": "vllm13",
+                     "KernelGenBench-cublas": "cublas"}.get(dataset, "aten")
+        full_name = f"{namespace}::{operator}"
     try:
-        test_modules = get_test_modules(dataset, config)
+        test_modules = get_test_modules(dataset, config, full_name)
     except ValueError as e:
         return {
             "passed": False,
@@ -214,13 +189,6 @@ def verify_single_kernel(
         verifier = Verifier(verify_config)
         verifier.set_modules(modules=test_modules, mode="accuracy")
 
-        # Determine namespace: extract from operator name if it has ::, otherwise infer from dataset
-        if "::" in operator:
-            full_name = operator
-        else:
-            namespace = {"KernelGenBench-vllm": "vllm13", "KernelGenBench-cublas": "cublas"}.get(dataset, "aten")
-            full_name = f"{namespace}::{operator}"
-
         # Prepare verification request
         verify_req = VerifyRequest(
             source=[Source(
@@ -252,6 +220,8 @@ def verify_single_kernel(
                     "speedup": _extract_avg_speedup(result.speedup),
                     "error": error_msg,
                 }
+                if result.info and result.info.get("error_kind"):
+                    result_dict["error_kind"] = result.info["error_kind"]
             else:
                 result_dict = {
                     "passed": False,
