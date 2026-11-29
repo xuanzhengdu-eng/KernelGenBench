@@ -198,6 +198,31 @@ def test_isolation_preserves_cuda_device_access(tmp_path):
     subprocess.run(isolate_command(command, tmp_path, {}, env), env=env, check=True, timeout=60)
 
 
+def test_two_claude_launches_do_not_share_absolute_tmp(tmp_path):
+    from methods.normal_cc.method import NormalCCMethod
+    check_isolation({})
+    method = NormalCCMethod()
+    handles = []
+    for operator in ("aten::asin", "aten::add"):
+        workspace = tmp_path / operator.replace("::", "__")
+        workspace.mkdir()
+        fake = workspace / "fake-claude"
+        fake.write_text("#!/usr/bin/python3\nimport json, time\n"
+                        f"open('/tmp/kernel.py', 'w').write({operator!r})\n"
+                        "time.sleep(1)\n"
+                        "code = open('/tmp/kernel.py').read()\n"
+                        "print(json.dumps({'type':'result', 'is_error':False, "
+                        "'result':'```python\\n# ' + code + '\\n```'}))\n")
+        fake.chmod(0o755)
+        config = {"dataset": "KernelGenBench", "agent": {"bin": str(fake)}}
+        handle = method.launch(operator, Path(operator.replace("::", "__") + ".md"), workspace, 0, config)
+        handles.append((operator, workspace, config, handle))
+    for operator, workspace, config, handle in handles:
+        assert handle["proc"].wait(timeout=20) == 0
+        result = method.finish(operator, handle, workspace, config)
+        assert result.code == "# " + operator
+
+
 @pytest.mark.parametrize("operator", ["aten::asin", "vllm13::cutlass_scaled_mm_azp",
                                      "vllm13::fused_add_rms_norm", "vllm13::gptq_marlin_24_gemm"])
 def test_real_verifier_imports_operator_tests_without_unrelated_modules(tmp_path, operator):
